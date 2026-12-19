@@ -18421,8 +18421,67 @@ pub fn Binder(comptime config: types.Config) type {
             var set_calls: u8 = 0;
             inner.set_calls = &set_calls;
             try valueExpr(context, &inner, key);
-            try sortableType(context.node(key).ty);
+            // A key with only a hash operator class (xid, cid, aclitem)
+            // groups by hashing (checkGroupImplementable).
+            if (!hashOnlyType(context.node(key).ty)) try sortableType(context.node(key).ty);
             return key;
+        }
+
+        /// Types with a hash but no btree operator class (pg_opclass).
+        fn hashOnlyType(ty: ast.Type) bool {
+            return ty == .xid or ty == .aclitem;
+        }
+
+        /// Types with a btree but no hash operator class (pg_opclass).
+        fn sortOnlyType(ty: ast.Type) bool {
+            return ty == .bit or ty == .varbit or ty == .money or ty == .tsvector or ty == .tsquery;
+        }
+
+        /// Whether expression `id` (unbound) calls an aggregate with ORDER
+        /// BY or DISTINCT inputs, which a hashed grouping cannot run.
+        fn orderedAggregateCall(context: *const Context, id: u16) bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            if (n.kind == .function and n.window == none and !n.within_group and (n.order != none or n.distinct)) return true;
+            if (n.kind == .scalar_subquery or n.kind == .exists_subquery or n.kind == .in_subquery) return false;
+            if (orderedAggregateCall(context, n.a) or orderedAggregateCall(context, n.c)) return true;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) if (orderedAggregateCall(context, item)) return true;
+            } else if (orderedAggregateCall(context, n.b)) return true;
+            return false;
+        }
+
+        /// preprocess_grouping_sets / create_grouping_paths: a grouping set
+        /// with a key that cannot be sorted must be hashed, which needs
+        /// every key of the set hashable and no ordered aggregate; else
+        /// "could not implement GROUP BY" (0A000).
+        fn checkGroupImplementable(context: *const Context, q: *const Ast.Select, p: *const Plan) Error!void {
+            if (p.key_count == 0 or p.key_count > 64) return;
+            var unsortable: u64 = 0;
+            var unhashable: u64 = 0;
+            for (p.keys[0..p.key_count], 0..) |key, index| {
+                const ty = context.node(key).ty;
+                if (hashOnlyType(ty)) unsortable |= @as(u64, 1) << @intCast(index);
+                if (sortOnlyType(ty)) unhashable |= @as(u64, 1) << @intCast(index);
+            }
+            if (unsortable == 0) return;
+            var ordered = orderedAggregateCall(context, q.having);
+            for (q.targets[0..q.count]) |*target| ordered = ordered or orderedAggregateCall(context, target.expr);
+            const all: u64 = if (p.key_count == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(p.key_count)) - 1;
+            var failed = false;
+            if (p.grouping_sets != none) {
+                var set = p.grouping_sets;
+                while (set != none) : (set = context.node(set).next) {
+                    const mask: u64 = @bitCast(context.node(set).integer);
+                    if (mask & unsortable != 0 and (mask & unhashable != 0 or ordered)) failed = true;
+                }
+            } else {
+                // A plain list or ROLLUP: its largest set is every key.
+                failed = all & unhashable != 0 or ordered;
+            }
+            if (failed) return fail(context, error.UnsupportedStatement).message("could not implement GROUP BY", .{})
+                .detail("Some of the datatypes only support hashing, while others only support sorting.", .{}).raise();
         }
 
         /// Structural equality of bound expressions (GROUP BY matching,
@@ -21367,6 +21426,7 @@ pub fn Binder(comptime config: types.Config) type {
                 p.key_count += 1;
             }
             if (q.grouping_sets != none) try bindGroupingSets(context, q, p);
+            try checkGroupImplementable(context, q, p);
             var saw = false;
             scope.aggregates = true;
             scope.windows = true;
