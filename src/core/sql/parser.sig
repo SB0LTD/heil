@@ -7969,10 +7969,10 @@ pub fn Parser(comptime config: types.Config) type {
                 notation.named = true;
                 // "argument name used more than once" (42601, at the name).
                 var buffer: [64]u8 = undefined;
-                var other: [64]u8 = undefined;
+                var earlier_buffer: [64]u8 = undefined;
                 if (identText(self.source, name, &buffer)) |text| {
                     for (notation.names[0..notation.name_count]) |earlier| {
-                        const seen = identText(self.source, earlier, &other) orelse continue;
+                        const seen = identText(self.source, earlier, &earlier_buffer) orelse continue;
                         if (std.mem.eql(u8, seen, text)) return self.syntaxMessage(name_at, "argument name \"{s}\" used more than once", .{text});
                     }
                 }

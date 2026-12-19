@@ -5219,10 +5219,10 @@ pub fn Routines(comptime config: types.Config) type {
                 }
 
                 /// A run-time error of a PL/pgSQL statement with its message.
-                noinline fn runFailure(self: *Self, err: Error, comptime state: *const [5]u8, comptime format: []const u8, args: anytype) Error {
+                noinline fn runFailure(self: *Self, err: Error, comptime state: *const [5]u8, comptime pattern: []const u8, args: anytype) Error {
                     var diag: Diagnostics = .{ .active = true, .err = err, .state = state.* };
                     var text: [160]u8 = undefined;
-                    setText(&diag.message, std.fmt.bufPrint(&text, format, args) catch format);
+                    setText(&diag.message, std.fmt.bufPrint(&text, pattern, args) catch pattern);
                     self.host.routineRaise(&diag);
                     return err;
                 }
