@@ -1923,8 +1923,9 @@ pub fn Parser(comptime config: types.Config) type {
                     break :blk 0;
                 };
                 if (which == 0) {
-                    // "unrecognized parameter" (the binder words it).
-                    if (out.bad == 0) {
+                    // "unrecognized parameter" (the binder words it); RESET
+                    // validates only what remains (view_reloptions).
+                    if (out.bad == 0 and !reset) {
                         out.bad = 1;
                         out.bad_name = .{ .start = name_token.start, .len = name_token.end - name_token.start };
                     }

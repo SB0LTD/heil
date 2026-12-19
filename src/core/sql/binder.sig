@@ -24326,6 +24326,15 @@ pub fn Binder(comptime config: types.Config) type {
                     if (options.reset & 1 != 0) out.extras.check_option = 0;
                     out.extras.view_flags = viewFlags(out.extras.view_flags, &options);
                 },
+                // ALTER TABLE on a view takes its SET / RESET as the view's
+                // (ATExecSetRelOptions: view_reloptions).
+                .table_options => |list| {
+                    const options = try relViewOptions(context, alter.options[list.first..][0..list.count], list.reset);
+                    try viewOptionsValid(context, &options);
+                    if (options.set & 1 != 0) out.extras.check_option = options.check_option;
+                    if (options.reset & 1 != 0) out.extras.check_option = 0;
+                    out.extras.view_flags = viewFlags(out.extras.view_flags, &options);
+                },
                 // ATSimplePermissions (alter_table_type_to_string).
                 .set_not_null, .drop_not_null, .drop_column => {
                     const what: []const u8 = switch (action.*) {
@@ -24361,6 +24370,62 @@ pub fn Binder(comptime config: types.Config) type {
             // The order bit only matters (and is only kept) with both set.
             if (flags & S.view_barrier_set == 0 or flags & S.view_invoker_set == 0) flags &= ~S.view_invoker_first;
             return flags;
+        }
+
+        /// A storage parameter list (ALTER TABLE ... SET / RESET) as a
+        /// view's options: check_option, security_barrier and
+        /// security_invoker; RESET names nothing it validates.
+        fn relViewOptions(context: *const Context, list: []const Ast.RelOption, reset: bool) Error!Ast.ViewOptions {
+            var out: Ast.ViewOptions = .{};
+            for (list) |*option| {
+                const name = toName(context, option.name);
+                const which: u8 = if (option.space != null) 0 else if (types.same(name.slice(), "check_option")) 1 else if (types.same(name.slice(), "security_barrier")) 2 else if (types.same(name.slice(), "security_invoker")) 4 else 0;
+                if (reset) {
+                    out.reset |= which;
+                    continue;
+                }
+                if (which == 0) {
+                    if (out.bad == 0) {
+                        out.bad = 1;
+                        out.bad_name = option.name.span;
+                    }
+                    continue;
+                }
+                if (which == 4 and out.set & 2 == 0) out.invoker_first = true;
+                out.set |= which;
+                var text = option.value.slice(context.source);
+                if (option.string and text.len >= 2) text = text[1 .. text.len - 1];
+                if (which == 1) {
+                    if (!option.has_value) return error.InvalidParameterValue;
+                    out.check_option = if (types.keyword(text, "local")) 1 else if (types.keyword(text, "cascaded")) 2 else blk: {
+                        if (out.bad == 0) {
+                            out.bad = 3;
+                            out.bad_option = which;
+                            out.bad_value = option.value;
+                        }
+                        break :blk 0;
+                    };
+                    continue;
+                }
+                var value = true;
+                if (option.has_value) {
+                    var known = false;
+                    inline for (.{ "true", "on", "yes", "1", "t", "y" }) |word| if (types.keyword(text, word)) {
+                        known = true;
+                    };
+                    inline for (.{ "false", "off", "no", "0", "f", "n" }) |word| if (types.keyword(text, word)) {
+                        known = true;
+                        value = false;
+                    };
+                    if (!known and out.bad == 0) {
+                        out.bad = 2;
+                        out.bad_option = which;
+                        out.bad_value = option.value;
+                    }
+                }
+                if (which == 2) out.barrier = value else out.invoker = value;
+            }
+            return out;
         }
 
         /// A view option the parser refused, with reloptions.c's 22023.
