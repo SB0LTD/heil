@@ -782,6 +782,9 @@ pub fn Binder(comptime config: types.Config) type {
                 .cast => return x.typmod == y.typmod and x.cast_type == y.cast_type and samePredicate(context, a_source, x.a, b_source, y.a, depth + 1),
                 .unary, .not_op => return samePredicate(context, a_source, x.a, b_source, y.a, depth + 1),
                 .binary, .and_op, .or_op => return samePredicate(context, a_source, x.a, b_source, y.a, depth + 1) and samePredicate(context, a_source, x.b, b_source, y.b, depth + 1),
+                // LIKE / ILIKE / SIMILAR TO: value, pattern and ESCAPE.
+                .like => return x.insensitive == y.insensitive and samePredicate(context, a_source, x.a, b_source, y.a, depth + 1) and
+                    samePredicate(context, a_source, x.b, b_source, y.b, depth + 1) and samePredicate(context, a_source, x.c, b_source, y.c, depth + 1),
                 .function, .coalesce => {
                     if (x.func != y.func or x.integer != y.integer or x.typmod != y.typmod) return false;
                     if (x.kind == .function and !ast.immutableBuiltin(x.func)) return false;
@@ -810,7 +813,10 @@ pub fn Binder(comptime config: types.Config) type {
                 keyElements(context, table, index, &elements);
                 var plain: usize = 0;
                 var exact = true;
-                var matched: [config.columns]bool = @splat(false);
+                // The elements compare as sets (an expression written
+                // twice, or indexed twice, matches once): every index
+                // expression is an element, and every element an index
+                // expression (list_member / list_difference).
                 for (elements[0..index.key_count]) |element| {
                     if (element.column != S.expression_key) {
                         plain += 1;
@@ -822,8 +828,15 @@ pub fn Binder(comptime config: types.Config) type {
                         continue;
                     }
                     var found = false;
-                    for (expressions, 0..) |id, position| if (!matched[position] and sameIndexExpr(context, id, element.expr, 0)) {
-                        matched[position] = true;
+                    for (expressions) |id| if (sameIndexExpr(context, id, element.expr, 0)) {
+                        found = true;
+                        break;
+                    };
+                    exact = exact and found;
+                }
+                for (expressions) |id| {
+                    var found = false;
+                    for (elements[0..index.key_count]) |element| if (element.column == S.expression_key and element.expr != none and sameIndexExpr(context, id, element.expr, 0)) {
                         found = true;
                         break;
                     };
@@ -831,7 +844,7 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 var used_count: usize = 0;
                 for (used) |flag| used_count += @intFromBool(flag);
-                if (!exact or plain != used_count or plain + expressions.len != index.key_count) continue;
+                if (!exact or plain != used_count) continue;
                 return .{ .index = which };
             }
             return error.InvalidColumnReference;
@@ -9474,9 +9487,14 @@ pub fn Binder(comptime config: types.Config) type {
                             break :blk .any;
                         };
                 } else {
-                    // The inference WHERE (B11 wave 7): bound over the table.
+                    // The inference WHERE (B11 wave 7): bound over the table
+                    // under its alias.
                     if (conflict.index_where != none) {
-                        const scope = tableScope(context, index);
+                        var scope = tableScope(context, index);
+                        if (table_alias) |name| {
+                            scope.rels[0].name = toName(context, name);
+                            scope.rels[0].aliased = true;
+                        }
                         try typeExpr(context, &scope, conflict.index_where);
                         try booleanArgument(context, conflict.index_where);
                     }
@@ -9502,6 +9520,12 @@ pub fn Binder(comptime config: types.Config) type {
             }
             // EXCLUDED is an ordinary relation name: an unqualified column
             // present in both is ambiguous (42702), as in PostgreSQL.
+            // A target itself named excluded (no alias) makes the name
+            // `excluded` ambiguous (scanNameSpaceForRefname, 42P09).
+            if (table_alias == null and types.same(entry.name.slice(), "excluded")) {
+                for (context.pool.assignmentsOf(conflict.assignments)) |*assignment| try excludedReference(context, assignment.value);
+                try excludedReference(context, conflict.where);
+            }
             scope.rels[1] = .{ .table = index, .name = literalName("excluded"), .privilege_exempt = true };
             scope.rel_count = 2;
             var update: Update = .{ .table = index, .values = @splat(none), .where = none, .key = none };
@@ -9511,6 +9535,21 @@ pub fn Binder(comptime config: types.Config) type {
             try bindDefaults(context, index, entry, &needed, &update.defaults, &update.generated);
             try bindChecks(context, index, entry, &update.checks);
             out.update = update;
+        }
+
+        /// The first column reference qualified `excluded` in (unbound)
+        /// expression `id`: 42P09 at the qualifier.
+        fn excludedReference(context: *const Context, id: u16) Error!void {
+            if (id == none) return;
+            const n = context.node(id);
+            if (n.kind == .column and n.qualifier.len != 0 and types.same(toName(context, n.qualifier).slice(), "excluded"))
+                return failAt(context, error.AmbiguousAlias, identStart(n.qualifier)).message("table reference \"excluded\" is ambiguous", .{}).raise();
+            try excludedReference(context, n.a);
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) try excludedReference(context, item);
+            } else try excludedReference(context, n.b);
+            try excludedReference(context, n.c);
         }
 
         fn integerColumn(data_type: types.DataType) bool {
