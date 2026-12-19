@@ -34881,6 +34881,7 @@ pub fn Database(comptime config: Config) type {
                         .hint("Use INSERT statements instead.", .{}).raise();
             }
             info.options = try self.copyOptions(&copy);
+            try self.copyConstantDefaults(slot, source, &copy, snap);
             info.count = bound.count;
             const table = &self.tables[bound.table];
             info.table = table.name;
@@ -34899,6 +34900,26 @@ pub fn Database(comptime config: Config) type {
             tx.copy_freeze = info.options.freeze;
             tx.copy_silent = info.options.verbosity == .silent;
             return info;
+        }
+
+        /// BeginCopyFrom's defaults: the columns outside the list (all of
+        /// them with the DEFAULT option) whose default is a constant are
+        /// coerced to the column before the copy stream opens (22001 for
+        /// an overlong one, as expression_planner folds it).
+        fn copyConstantDefaults(self: *Self, slot: u16, source: []const u8, copy: *const A.Copy, snap: Snapshot) Error!void {
+            const context = self.bindContext(source, .standard, snap);
+            const bound = try B.bindCopy(&context, copy, true);
+            const table = &self.tables[bound.table];
+            var used: [config.columns]bool = @splat(true);
+            if (!copy.options.default_string.set) for (bound.mapping[0..bound.count]) |column| {
+                used[column] = false;
+            };
+            var ctx = self.evalContext(source);
+            const derived: D.Derived = .{ .defaults = &bound.defaults, .generated = &bound.generated, .checks = &bound.checks };
+            if (!D.hasConstantDefault(&ctx, table, derived, &used)) return;
+            self.statementHooks(slot, snap);
+            ctx = self.evalContext(source);
+            try D.constantDefaults(&ctx, table, derived, &used);
         }
 
         /// Catalog names for output formatted after the statement (regproc
