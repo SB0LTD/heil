@@ -14449,6 +14449,10 @@ pub fn Binder(comptime config: types.Config) type {
                     // child table's row type to an ancestor's (PostgreSQL
                     // ConvertRowtypeExpr); an anonymous record is checked
                     // field by field at run time.
+                    // A typed table's row is its OF type's in any context
+                    // (typeIsOfTypedTable; the layouts are the same).
+                    if (n.typmod > 0 and typedTableType(context, @intCast(n.typmod)) == @as(u32, @intCast(typmod)))
+                        return recordCastNode(context, id, .record, typmod);
                     if (n.typmod > 0 and !(mode == .explicit and rowTypeInherits(context, @intCast(n.typmod), @intCast(typmod))))
                         return if (mode == .explicit) error.CannotCoerce else error.TypeMismatch;
                     if (mode != .explicit) return error.TypeMismatch;
@@ -14462,6 +14466,15 @@ pub fn Binder(comptime config: types.Config) type {
                     return recordCastNode(context, id, .record, typmod);
                 },
             }
+        }
+
+        /// The composite type a typed table (CREATE TABLE ... OF type) is
+        /// of, by the table's row type; 0 for any other row type.
+        fn typedTableType(context: *const Context, row_type: u32) u32 {
+            const relation = row_types.relationOfRowType(row_type) orelse return 0;
+            const pool = context.rel_options orelse return 0;
+            const text = RS.find(pool.find(relation), RS.of_type_key) orelse return 0;
+            return std.fmt.parseInt(u32, text, 10) catch 0;
         }
 
         /// Whether row type `from` is a table's whose ancestors include the
@@ -15846,6 +15859,15 @@ pub fn Binder(comptime config: types.Config) type {
                         supplied[position].implicit_to[found] = cast.target;
                         found += 1;
                     }
+                }
+                // A typed table's row converts to the type it is OF
+                // (can_coerce_type: typeIsOfTypedTable).
+                if (value_node.ty == .record and value_node.typmod > 0) {
+                    const of_type = typedTableType(context, @intCast(value_node.typmod));
+                    if (of_type != 0) for (&supplied[position].implicit_to) |*target| if (target.* == 0) {
+                        target.* = of_type;
+                        break;
+                    };
                 }
             }
             var best: ?usize = null;
@@ -24521,7 +24543,8 @@ pub fn Binder(comptime config: types.Config) type {
                         .inherit, .no_inherit => "cannot change inheritance of typed table",
                         else => null,
                     };
-                    if (refused) |text| return fail(context, error.WrongObjectType).message("{s}", .{text}).raise();
+                    // ATPrepAlterColumnType points at the column (def->location).
+                    if (refused) |text| return (if (action.* == .alter_type) failAt(context, error.WrongObjectType, identStart(action.alter_type.column)) else fail(context, error.WrongObjectType)).message("{s}", .{text}).raise();
                 }
             };
             if (alter.actions.len == 1 and context.family_target == null) switch (context.pool.actionsOf(alter.actions)[0]) {
