@@ -8821,7 +8821,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             // A column DEFAULT at CREATE / ALTER (transformExpr with
             // EXPR_KIND_COLUMN_DEFAULT), positioned in the statement.
-            if (row_table == null and source_owner == -1) try defaultExpressionWalk(context, &sub, id, std.mem.indexOf(u8, context.source, sub.source));
+            if (row_table == null and source_owner == -1) try defaultExpressionWalk(context, &sub, id, std.mem.indexOf(u8, context.source, sub.source), id);
             const scope: Scope = if (row_table) |table| tableScope(&sub, table) else .{};
             typeExpr(&sub, &scope, id) catch |err| return shiftedPosition(context, err, base);
             const assigned = assignment(&sub, id, column) catch |err| return shiftedPosition(context, err, base);
@@ -8843,7 +8843,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// aggregate, window or set-returning call after its arguments.
         /// `sub` parsed the expression text, which starts at `base` in the
         /// statement when it is found there.
-        fn defaultExpressionWalk(context: *const Context, sub: *const Context, id: u16, base: ?usize) Error!void {
+        fn defaultExpressionWalk(context: *const Context, sub: *const Context, id: u16, base: ?usize, root: u16) Error!void {
             if (id == none) return;
             const n = sub.node(id);
             const Raise = struct {
@@ -8852,16 +8852,17 @@ pub fn Binder(comptime config: types.Config) type {
                 }
             };
             switch (n.kind) {
-                .scalar_subquery, .exists_subquery, .in_subquery => return fail(context, error.UnsupportedStatement).message("cannot use subquery in DEFAULT expression", .{}).raise(),
+                // A sublink's location is its own start (`(SELECT ...)`, EXISTS).
+                .scalar_subquery, .exists_subquery, .in_subquery => return Raise.at(context, if (id == root and n.kind != .in_subquery) base else null, error.UnsupportedStatement, 0, "cannot use subquery in DEFAULT expression"),
                 .column => return Raise.at(context, base, error.InvalidColumnReference, identStart(if (n.qualifier.len != 0) n.qualifier else n.name), "cannot use column reference in DEFAULT expression"),
                 else => {},
             }
-            try defaultExpressionWalk(context, sub, n.a, base);
+            try defaultExpressionWalk(context, sub, n.a, base, root);
             if (listOwner(n.kind)) {
                 var item = n.b;
-                while (item != none) : (item = sub.node(item).next) try defaultExpressionWalk(context, sub, item, base);
-            } else try defaultExpressionWalk(context, sub, n.b, base);
-            try defaultExpressionWalk(context, sub, n.c, base);
+                while (item != none) : (item = sub.node(item).next) try defaultExpressionWalk(context, sub, item, base, root);
+            } else try defaultExpressionWalk(context, sub, n.b, base, root);
+            try defaultExpressionWalk(context, sub, n.c, base, root);
             const call = n.kind == .aggregate or n.kind == .function;
             if (!call or n.name.len == 0) return;
             const name = toName(sub, n.name);
@@ -12713,7 +12714,7 @@ pub fn Binder(comptime config: types.Config) type {
             };
             if (!temporary) return namespace;
             if (context.temp_namespace == 0) return error.UnsupportedStatement;
-            if (schema != null and namespace != context.temp_namespace) return fail(context, error.InvalidTableDefinition).message("cannot create temporary relation in non-temporary schema", .{}).raise();
+            if (schema != null and namespace != context.temp_namespace) return failAt(context, error.InvalidTableDefinition, identStart(schema.?)).message("cannot create temporary relation in non-temporary schema", .{}).raise();
             return context.temp_namespace;
         }
 
@@ -22921,7 +22922,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     if (create.unlogged) {
                         if (create.partition_by != .none) return fail(context, error.UnsupportedStatement).message("partitioned tables cannot be unlogged", .{}).raise();
-                        if (namespace == context.temp_namespace and context.temp_namespace != 0) return fail(context, error.InvalidTableDefinition).message("only temporary relations may be created in temporary schemas", .{}).raise();
+                        if (namespace == context.temp_namespace and context.temp_namespace != 0) return failAt(context, error.InvalidTableDefinition, identStart(create.schema orelse create.name)).message("only temporary relations may be created in temporary schemas", .{}).raise();
                         const item = RS.persistence_key ++ "=u";
                         if (reloptions.len + item.len + 1 > reloptions.bytes.len) return error.ProgramLimitExceeded;
                         @memcpy(reloptions.bytes[reloptions.len..][0..item.len], item);
@@ -24000,8 +24001,15 @@ pub fn Binder(comptime config: types.Config) type {
             // (42P16) outside the parent's recursion; "cannot alter column
             // because it is part of the partition key" (42P16).
             const column_name = out.columns[position].name.slice();
+            // ATPrepAlterColumnType's order, each at the column (def->location):
+            // USING on a generated column (42611), then inherited, then
+            // partition key columns (42P16).
+            const at = identStart(change.column);
+            if (out.columns[position].default_kind == .generated and change.using.len != 0)
+                return failAt(context, error.InvalidColumnDefinition, at).message("cannot specify USING when altering type of generated column", .{})
+                    .detail("Column \"{s}\" is a generated column.", .{column_name}).raise();
             if (context.family_target == null and entry.parent != 0 and inheritedColumn(context, entry, origin))
-                return fail(context, error.InvalidTableDefinition).message("cannot alter inherited column \"{s}\"", .{column_name}).raise();
+                return failAt(context, error.InvalidTableDefinition, at).message("cannot alter inherited column \"{s}\"", .{column_name}).raise();
             // A member that also inherits the column from outside the
             // altered family (ATPrepAlterColumnType's attinhcount check).
             if (context.family_target != null) {
@@ -24010,13 +24018,9 @@ pub fn Binder(comptime config: types.Config) type {
                     return fail(context, error.InvalidTableDefinition).message("cannot alter inherited column \"{s}\" of relation \"{s}\"", .{ column_name, entry.name.slice() }).raise();
             }
             if (entry.relkind == 'p' and partitionKeyUses(context, entry, origin))
-                return fail(context, error.InvalidTableDefinition).message("cannot alter column \"{s}\" because it is part of the partition key of relation \"{s}\"", .{ column_name, entry.name.slice() }).raise();
+                return failAt(context, error.InvalidTableDefinition, at).message("cannot alter column \"{s}\" because it is part of the partition key of relation \"{s}\"", .{ column_name, entry.name.slice() }).raise();
             const column = &out.columns[position];
             if (column.data_type == .mysql_bigint_unsigned) return error.UnsupportedStatement;
-            // "cannot specify USING when altering type of generated column" (42611).
-            if (column.default_kind == .generated and change.using.len != 0)
-                return fail(context, error.InvalidColumnDefinition).message("cannot specify USING when altering type of generated column", .{})
-                    .detail("Column \"{s}\" is a generated column.", .{column_name}).raise();
             // "cannot alter type of a column used by a generated column" (0A000).
             for (out.columns[0..out.count], 0..) |*other, at| {
                 if (at == position or other.default_kind != .generated) continue;
