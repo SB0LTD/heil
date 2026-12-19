@@ -20601,7 +20601,8 @@ pub fn Binder(comptime config: types.Config) type {
             }
             // transformRangeTableSample: a plain table or materialized view
             // (a family is sampled member by member).
-            if (rel.table == null) return failAt(context, error.WrongObjectType, identStart(item.name)).message("TABLESAMPLE clause can only be applied to tables and materialized views", .{}).raise();
+            const family = rel.table == null and source.family and source.plan != none;
+            if (rel.table == null and !family) return failAt(context, error.WrongObjectType, identStart(item.name)).message("TABLESAMPLE clause can only be applied to tables and materialized views", .{}).raise();
             const percent = call.b;
             if (percent == none or context.node(percent).next != none) return error.InvalidTablesampleArgument;
             var scope: Scope = .{ .parent = parent, .ctes = env };
@@ -20619,6 +20620,16 @@ pub fn Binder(comptime config: types.Config) type {
             }
             const typed_percent = if (context.node(percent).ty == .float4) percent else try convert(context, percent, .float4, -1, .implicit);
             const typed_seed = if (item.sample_seed == none or context.node(item.sample_seed).ty == .float8) item.sample_seed else try convert(context, item.sample_seed, .float8, -1, .implicit);
+            if (family) {
+                // A partitioned or inheritance family (the Sample Scans of
+                // its appendrel): every member table's scan applies the
+                // sample. Arguments reaching an enclosing query are not
+                // re-run per member yet.
+                for ([_]u16{ typed_percent, typed_seed }) |arg| if (arg != none and (correlatedSublink(context, arg) or referencesLevel(context, arg, 1) or referencesLevel(context, arg, 2)))
+                    return error.UnsupportedStatement;
+                sampleFamily(context, source.plan, item.sample_method, typed_percent, typed_seed);
+                return;
+            }
             const wrapper = try wrapRelation(context, rel, source.*);
             const p = &plansOf(context).items[wrapper];
             p.sources[0].sample_method = item.sample_method;
@@ -20632,6 +20643,29 @@ pub fn Binder(comptime config: types.Config) type {
             };
             rel.* = .{ .name = rel.name, .plan = wrapper };
             source.* = .{ .join = source.join, .plan = wrapper, .group_end = source.group_end };
+        }
+
+        /// The member scans of a family's UNION ALL (appendFamily: one
+        /// `SELECT ... FROM ONLY member` block per member) take the sample;
+        /// their bind-time access paths give way to the sampled scan.
+        fn sampleFamily(context: *const Context, id: u16, method: u8, percent: u16, seed: u16) void {
+            const plans = plansOf(context);
+            if (id == none or id >= plans.len) return;
+            const p = &plans.items[id];
+            if (p.set_op != .none) {
+                sampleFamily(context, p.left, method, percent, seed);
+                sampleFamily(context, p.right, method, percent, seed);
+                return;
+            }
+            if (p.source_count != 1 or p.sources[0].table == null) return;
+            const s = &p.sources[0];
+            s.sample_method = method;
+            s.sample_percent = percent;
+            s.sample_seed = seed;
+            s.index = .{};
+            s.key = none;
+            s.reverse = none;
+            s.fold = none;
         }
 
         /// `SELECT *` over one relation as a plan of its own.
