@@ -12467,7 +12467,13 @@ pub fn Binder(comptime config: types.Config) type {
                         // operator's text: unnamed like any operator.
                         .routine => if (n.name.len == 0) break :blk if (n.text.len != 0) .{ .name = "?column?", .strength = 0 } else figure(context, n.b, buffer),
                         // An operator bound as its function (json #> text[]).
-                        .builtin_immutable, .builtin_stable, .builtin_volatile => if (n.name.len == 0) break :blk .{ .name = "?column?", .strength = 0 },
+                        .builtin_immutable, .builtin_stable, .builtin_volatile => {
+                            if (n.name.len == 0) break :blk .{ .name = "?column?", .strength = 0 };
+                            // TRIM(... FROM bytea) calls byteatrim's btrim/ltrim/rtrim.
+                            if (n.integer == @intFromEnum(FB.Fn.bytea_btrim)) break :blk .{ .name = "btrim", .strength = 2 };
+                            if (n.integer == @intFromEnum(FB.Fn.bytea_ltrim)) break :blk .{ .name = "ltrim", .strength = 2 };
+                            if (n.integer == @intFromEnum(FB.Fn.bytea_rtrim)) break :blk .{ .name = "rtrim", .strength = 2 };
+                        },
                         else => {},
                     }
                     // A function without a name is an operator's (a user
