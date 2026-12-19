@@ -9337,6 +9337,13 @@ pub fn Database(comptime config: Config) type {
                 for (other.constraints[0..other.constraint_count]) |*constraint| {
                     if (constraint.kind == .foreign and constraint.ref_oid == oid) return true;
                 }
+                // A member's column storing this relation's row type: that
+                // member goes first (dropTable refuses a row type a column
+                // still stores).
+                const row_type = row_types.rowTypeOf(oid);
+                for (other.columns[0..other.column_count]) |*column| {
+                    if ((column.data_type == .record or types.elementData(column.data_type) == .record) and column.typmod == @as(i64, row_type)) return true;
+                }
             }
             return false;
         }
