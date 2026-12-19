@@ -41379,6 +41379,9 @@ pub fn Database(comptime config: Config) type {
             if (routine.setting_count != 0) {
                 if (self.routine_depth == 0) return error.StackDepthExceeded;
                 scope.level = self.routine_depth - 1;
+                // A rollback returns to the values before the SET clauses
+                // (guc.c's transaction stack), not to those inside the call.
+                try state.preserve();
                 self.routine_saved[scope.level] = state.values;
                 routineSettingValues(state, routine, &state.values) catch |err| {
                     state.values = self.routine_saved[scope.level];
