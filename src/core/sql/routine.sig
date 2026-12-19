@@ -4994,14 +4994,16 @@ pub fn Routines(comptime config: types.Config) type {
                         var ty: types.Type = .unknown;
                         self.noteExpression(span, false);
                         const value = try self.host.routineEvaluateTyped(self.frame, self.source, span.start, span.end, null, &ty);
-                        if (value == .null_value) return error.NullValueNotAllowed;
+                        if (value == .null_value) return self.runFailure(error.NullValueNotAllowed, "22004", "FOREACH expression must not be null", .{});
                         const element = types.elementType(ty) orelse return error.TypeMismatch;
                         if (value != .array or value.array.indirect()) return error.TextCapacity;
                         const target_array = types.elementType(place.ty) != null;
-                        if (slice > 0 and !target_array) return error.TypeMismatch;
-                        if (slice == 0 and target_array) return error.TypeMismatch;
                         const layout = V.Arrays.shape(value.array.slice());
-                        if (slice > layout.ndim) return error.ArraySubscriptError;
+                        // exec_stmt_foreach_a's order: the slice, then the
+                        // loop variable.
+                        if (slice > layout.ndim) return self.runFailure(error.ArraySubscriptError, "2202E", "slice dimension ({d}) is out of the valid range 0..{d}", .{ slice, layout.ndim });
+                        if (slice > 0 and !target_array) return self.runFailure(error.TypeMismatch, "42804", "FOREACH ... SLICE loop variable must be of an array type", .{});
+                        if (slice == 0 and target_array) return self.runFailure(error.TypeMismatch, "42804", "FOREACH loop variable must not be of an array type", .{});
                         var reader = V.Arrays.Reader.init(value.array.slice());
                         var iterated = false;
                         while (reader.index < reader.total) {
@@ -5211,6 +5213,15 @@ pub fn Routines(comptime config: types.Config) type {
                     self.result = try self.resultValue(span);
                     self.returned = true;
                     return .returned;
+                }
+
+                /// A run-time error of a PL/pgSQL statement with its message.
+                noinline fn runFailure(self: *Self, err: Error, comptime state: *const [5]u8, comptime format: []const u8, args: anytype) Error {
+                    var diag: Diagnostics = .{ .active = true, .err = err, .state = state.* };
+                    var text: [160]u8 = undefined;
+                    setText(&diag.message, std.fmt.bufPrint(&text, format, args) catch format);
+                    self.host.routineRaise(&diag);
+                    return err;
                 }
 
                 /// A compile error (42601) without a position: the host adds
