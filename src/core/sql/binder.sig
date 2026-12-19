@@ -3011,8 +3011,14 @@ pub fn Binder(comptime config: types.Config) type {
                 try coerce(context, a.*, .text);
                 return coerce(context, b.*, .text);
             }
-            if (left == .unknown) return coerce(context, a.*, right);
-            if (right == .unknown) return coerce(context, b.*, left);
+            if (left == .unknown) {
+                vectorLiteral(context, a.*, b.*);
+                return coerce(context, a.*, right);
+            }
+            if (right == .unknown) {
+                vectorLiteral(context, b.*, a.*);
+                return coerce(context, b.*, left);
+            }
             if (left == .json or right == .json or left == .jsonpath or right == .jsonpath or left == .refcursor or right == .refcursor) return error.UndefinedFunction;
             // point and box have no ordinary comparison operators here.
             if (geometricType(left) or geometricType(right) or left == .xml or right == .xml) return error.UndefinedFunction;
@@ -3032,6 +3038,13 @@ pub fn Binder(comptime config: types.Config) type {
             const date_typmod = if (target == .timestamp or target == .timestamptz) ast.date_compare_typmod else -1;
             a.* = try convert(context, a.*, target, if (left == .date) date_typmod else -1, .implicit);
             b.* = try convert(context, b.*, target, if (right == .date) date_typmod else -1, .implicit);
+        }
+
+        /// An untyped literal compared with an int2vector / oidvector reads
+        /// with the vector input (`proargtypes <> ''`: oidvectorin).
+        fn vectorLiteral(context: *const Context, literal: u16, other: u16) void {
+            const typmod = outputTypmod(context, other);
+            if (typmod == ast.int2vector_typmod or typmod == ast.oidvector_typmod) context.node(literal).typmod = typmod;
         }
 
         /// `x::regclass IN ('a', 'b')`: the list's common type is the reg
